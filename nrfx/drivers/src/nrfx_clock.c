@@ -37,6 +37,12 @@
 
 #include <nrfx_clock.h>
 #include <nrf_erratas.h>
+#if CONFIG_RADIO_ESB_BT
+#include <mpsl.h>
+#include <mpsl_clock.h>
+extern bool ble_mode;
+static nrfx_clock_event_handler_t event_handler;
+#endif
 
 #define NRFX_LOG_MODULE CLOCK
 #include <nrfx_log.h>
@@ -177,6 +183,14 @@ static nrfx_clock_cb_t m_clock_cb;
 bool nrfx_clock_irq_enabled;
 #endif
 
+#if CONFIG_RADIO_ESB_BT
+static void mpsl_hfclk_callback(void)
+{
+	event_handler(NRFX_CLOCK_EVT_HFCLK_STARTED);
+}
+#endif
+
+
 #if NRFX_CHECK(USE_WORKAROUND_FOR_ANOMALY_132)
 /**
  * @brief Function for applying delay of 138us before starting LFCLK.
@@ -218,11 +232,47 @@ static void clock_stop(nrf_clock_domain_t domain)
     switch (domain)
     {
         case NRF_CLOCK_DOMAIN_LFCLK:
+#if CONFIG_RADIO_ESB_BT
+        if(ble_mode)
+        {
+            event_handler(NRFX_CLOCK_EVT_LFCLK_STARTED);
+        }
+        else
+        {
+            int_mask = NRF_CLOCK_INT_LF_STARTED_MASK;
+            task = NRF_CLOCK_TASK_LFCLKSTOP;
+            event = NRF_CLOCK_EVENT_LFCLKSTARTED;
+        }
+        break;
+
+#else
+
             int_mask = NRF_CLOCK_INT_LF_STARTED_MASK;
             task = NRF_CLOCK_TASK_LFCLKSTOP;
             event = NRF_CLOCK_EVENT_LFCLKSTARTED;
             break;
+#endif
         case NRF_CLOCK_DOMAIN_HFCLK:
+#if CONFIG_RADIO_ESB_BT
+            if(ble_mode)
+            {
+                mpsl_clock_hfclk_request(mpsl_hfclk_callback);
+            }
+            else
+            {
+            int_mask = NRF_CLOCK_INT_HF_STARTED_MASK |
+#if NRF_CLOCK_HAS_XO_TUNE
+                       NRF_CLOCK_INT_XOTUNED_MASK |
+                       NRF_CLOCK_INT_XOTUNEFAILED_MASK |
+                       NRF_CLOCK_INT_XOTUNEERROR_MASK |
+#endif
+                       0;
+            task = NRF_CLOCK_TASK_HFCLKSTOP;
+            event = NRF_CLOCK_EVENT_HFCLKSTARTED;
+            }
+            break;
+
+#else
             int_mask = NRF_CLOCK_INT_HF_STARTED_MASK |
 #if NRF_CLOCK_HAS_XO_TUNE
                        NRF_CLOCK_INT_XOTUNED_MASK |
@@ -233,6 +283,7 @@ static void clock_stop(nrf_clock_domain_t domain)
             task = NRF_CLOCK_TASK_HFCLKSTOP;
             event = NRF_CLOCK_EVENT_HFCLKSTARTED;
             break;
+#endif            
 #if NRF_CLOCK_HAS_HFCLK192M
         case NRF_CLOCK_DOMAIN_HFCLK192M:
             int_mask = NRF_CLOCK_INT_HF192M_STARTED_MASK;
@@ -316,9 +367,43 @@ static bool clock_lfclksrc_tweak(nrf_clock_lfclk_t * p_lfclksrc)
     }
     return is_correct_clk;
 }
-
+#if CONFIG_RADIO_ESB_BT
+nrfx_err_t nrfx_clock_init(nrfx_clock_event_handler_t handler)
+#else
 nrfx_err_t nrfx_clock_init(nrfx_clock_event_handler_t event_handler)
+#endif
 {
+#if CONFIG_RADIO_ESB_BT
+    if(ble_mode)
+    {
+        event_handler = handler;
+
+        return NRFX_SUCCESS;
+    }
+    else 
+{
+    nrfx_err_t err_code = NRFX_SUCCESS;
+    if (m_clock_cb.module_initialized)
+    {
+        err_code = NRFX_ERROR_ALREADY;
+    }
+    else
+    {
+#if NRFX_CHECK(NRFX_CLOCK_CONFIG_LF_CAL_ENABLED)
+        m_clock_cb.cal_state = CAL_STATE_IDLE;
+#endif
+            m_clock_cb.event_handler = handler;
+            m_clock_cb.module_initialized = true;
+#if NRFX_CHECK(USE_WORKAROUND_FOR_ANOMALY_201)
+            m_clock_cb.hfclk_started = false;
+#endif
+        }
+    
+        NRFX_LOG_INFO("Function: %s, error code: %s.", __func__, NRFX_LOG_ERROR_STRING_GET(err_code));
+        return err_code;
+    }
+    
+#else
     nrfx_err_t err_code = NRFX_SUCCESS;
     if (m_clock_cb.module_initialized)
     {
@@ -338,10 +423,18 @@ nrfx_err_t nrfx_clock_init(nrfx_clock_event_handler_t event_handler)
 
     NRFX_LOG_INFO("Function: %s, error code: %s.", __func__, NRFX_LOG_ERROR_STRING_GET(err_code));
     return err_code;
+#endif
 }
 
 void nrfx_clock_enable(void)
 {
+#if CONFIG_RADIO_ESB_BT
+    if(ble_mode)
+    {
+        /*do nothing*/
+    }
+    else
+    {
     NRFX_ASSERT(m_clock_cb.module_initialized);
     if (m_clock_cb.event_handler)
     {
@@ -359,6 +452,26 @@ void nrfx_clock_enable(void)
 #endif
 
     NRFX_LOG_INFO("Module enabled.");
+}
+#else    
+    NRFX_ASSERT(m_clock_cb.module_initialized);
+    if (m_clock_cb.event_handler)
+    {
+        nrfx_power_clock_irq_init();
+    }
+    nrf_clock_lf_src_set(NRF_CLOCK, clock_initial_lfclksrc_get());
+#if NRF_CLOCK_HAS_HFCLKSRC
+    nrf_clock_hf_src_set(NRF_CLOCK, NRF_CLOCK_HFCLK_HIGH_ACCURACY);
+#endif
+#if NRF_CLOCK_HAS_HFCLK192M
+    nrf_clock_hfclk192m_src_set(NRF_CLOCK, (nrf_clock_hfclk_t)NRFX_CLOCK_CONFIG_HFCLK192M_SRC);
+#endif
+#if NRFX_CHECK(NRFX_POWER_ENABLED)
+    nrfx_clock_irq_enabled = true;
+#endif
+
+    NRFX_LOG_INFO("Module enabled.");
+#endif    
 }
 
 void nrfx_clock_disable(void)
@@ -420,7 +533,22 @@ void nrfx_clock_start(nrf_clock_domain_t domain)
     uint32_t          int_mask;
     nrf_clock_event_t event;
     nrf_clock_task_t  task;
-
+#if CONFIG_RADIO_ESB_BT
+    if(ble_mode)
+    {
+        switch (domain) {
+            case NRF_CLOCK_DOMAIN_HFCLK:
+                mpsl_clock_hfclk_request(mpsl_hfclk_callback);
+                break;
+            case NRF_CLOCK_DOMAIN_LFCLK:
+                event_handler(NRFX_CLOCK_EVT_LFCLK_STARTED);
+                break;
+            default:
+                __ASSERT(0, "Not supported");
+            }
+    }
+    else
+    {
     NRFX_ASSERT(m_clock_cb.module_initialized);
     switch (domain)
     {
@@ -530,10 +658,144 @@ void nrfx_clock_start(nrf_clock_domain_t domain)
     }
 }
 
+
+#else
+    NRFX_ASSERT(m_clock_cb.module_initialized);
+    switch (domain)
+    {
+        case NRF_CLOCK_DOMAIN_LFCLK:
+        {
+            nrf_clock_lfclk_t lfclksrc;
+            if (nrf_clock_is_running(NRF_CLOCK, NRF_CLOCK_DOMAIN_LFCLK, &lfclksrc))
+            {
+                // LF clock is already running. Inspect its source.
+                // If LF clock source is inappropriate then it will be stopped and modified.
+                // Ignore return value as LF clock will be started again regardless of the result.
+                (void)clock_lfclksrc_tweak(&lfclksrc);
+            }
+            else if (nrf_clock_start_task_check(NRF_CLOCK, NRF_CLOCK_DOMAIN_LFCLK))
+            {
+                // LF clock is not active yet but was started already. Inspect its source.
+                lfclksrc = nrf_clock_lf_srccopy_get(NRF_CLOCK);
+                if (clock_lfclksrc_tweak(&lfclksrc))
+                {
+                    // LF clock was started already and the configured source
+                    // corresponds to the user configuration.
+                    // No action is needed as the chosen LF clock source will become active soon.
+                    if (m_clock_cb.event_handler)
+                    {
+                        nrf_clock_int_enable(NRF_CLOCK, NRF_CLOCK_INT_LF_STARTED_MASK);
+                    }
+                    else
+                    {
+                        while (!nrf_clock_event_check(NRF_CLOCK, NRF_CLOCK_EVENT_LFCLKSTARTED))
+                        {}
+                        nrf_clock_event_clear(NRF_CLOCK, NRF_CLOCK_EVENT_LFCLKSTARTED);
+                    }
+                    return;
+                }
+                // Otherwise LF clock was started already but with inappropriate source.
+                // LF clock was stopped and modified. Now it will be restarted.
+            }
+            else
+            {
+                // LF clock not active and not started.
+                lfclksrc = clock_initial_lfclksrc_get();
+            }
+            nrf_clock_lf_src_set(NRF_CLOCK, lfclksrc);
+        }
+            event    = NRF_CLOCK_EVENT_LFCLKSTARTED;
+            int_mask = NRF_CLOCK_INT_LF_STARTED_MASK;
+            task     = NRF_CLOCK_TASK_LFCLKSTART;
+            break;
+        case NRF_CLOCK_DOMAIN_HFCLK:
+            event    = NRF_CLOCK_EVENT_HFCLKSTARTED;
+            int_mask = NRF_CLOCK_INT_HF_STARTED_MASK |
+#if NRF_CLOCK_HAS_XO_TUNE
+                       NRF_CLOCK_INT_XOTUNED_MASK |
+                       NRF_CLOCK_INT_XOTUNEERROR_MASK |
+                       NRF_CLOCK_INT_XOTUNEFAILED_MASK |
+#endif
+                       0;
+#if NRF_CLOCK_HAS_XO_TUNE
+            nrf_clock_event_clear(NRF_CLOCK, NRF_CLOCK_EVENT_XOTUNED);
+            nrf_clock_event_clear(NRF_CLOCK, NRF_CLOCK_EVENT_XOTUNEFAILED);
+            nrf_clock_event_clear(NRF_CLOCK, NRF_CLOCK_EVENT_XOTUNEERROR);
+#endif
+            task     = NRF_CLOCK_TASK_HFCLKSTART;
+#if NRFX_CHECK(NRF54L_ERRATA_39_ENABLE_WORKAROUND)
+            if (nrf54l_errata_39())
+            {
+                nrf_clock_task_trigger(NRF_CLOCK, NRF_CLOCK_TASK_PLLSTART);
+            }
+#endif
+            break;
+#if NRF_CLOCK_HAS_HFCLK192M
+        case NRF_CLOCK_DOMAIN_HFCLK192M:
+            event    = NRF_CLOCK_EVENT_HFCLK192MSTARTED;
+            int_mask = NRF_CLOCK_INT_HF192M_STARTED_MASK;
+            task     = NRF_CLOCK_TASK_HFCLK192MSTART;
+            break;
+#endif
+#if NRF_CLOCK_HAS_HFCLKAUDIO
+        case NRF_CLOCK_DOMAIN_HFCLKAUDIO:
+            event    = NRF_CLOCK_EVENT_HFCLKAUDIOSTARTED;
+            int_mask = NRF_CLOCK_INT_HFAUDIO_STARTED_MASK;
+            task     = NRF_CLOCK_TASK_HFCLKAUDIOSTART;
+            break;
+#endif
+        default:
+            NRFX_ASSERT(0);
+            return;
+    }
+
+    nrf_clock_event_clear(NRF_CLOCK, event);
+#if NRFX_CHECK(USE_WORKAROUND_FOR_ANOMALY_132)
+    if (event == NRF_CLOCK_EVENT_LFCLKSTARTED)
+    {
+        nrfx_clock_anomaly_132();
+    }
+#endif
+    nrf_clock_task_trigger(NRF_CLOCK, task);
+    if (m_clock_cb.event_handler)
+    {
+        nrf_clock_int_enable(NRF_CLOCK, int_mask);
+    }
+    else
+    {
+        while (!nrf_clock_event_check(NRF_CLOCK, event))
+        {}
+        nrf_clock_event_clear(NRF_CLOCK, event);
+    }
+#endif
+}
+
 void nrfx_clock_stop(nrf_clock_domain_t domain)
 {
+#if CONFIG_RADIO_ESB_BT
+    if(ble_mode)
+    {
+        switch (domain) {
+            case NRF_CLOCK_DOMAIN_HFCLK:
+                mpsl_clock_hfclk_release();
+                break;
+            case NRF_CLOCK_DOMAIN_LFCLK:
+                /* empty */
+                break;
+            default:
+                __ASSERT(0, "Not supported");
+            }
+    }
+    else
+    {
     NRFX_ASSERT(m_clock_cb.module_initialized);
     clock_stop(domain);
+}
+
+#else   
+    NRFX_ASSERT(m_clock_cb.module_initialized);
+    clock_stop(domain);
+#endif
 }
 
 #if NRF_CLOCK_HAS_CALIBRATION && NRFX_CHECK(NRFX_CLOCK_CONFIG_LF_CAL_ENABLED)
@@ -790,6 +1052,13 @@ nrfx_err_t nrfx_clock_divider_set(nrf_clock_domain_t domain,
 
 void nrfx_clock_irq_handler(void)
 {
+#if CONFIG_RADIO_ESB_BT
+    if(ble_mode)
+    {
+        MPSL_IRQ_CLOCK_Handler();
+    }
+    else
+    {
 #if NRF_CLOCK_HAS_INTPEND
     uint32_t intpend = nrf_clock_int_pending_get(NRF_CLOCK);
 #else
@@ -895,6 +1164,114 @@ void nrfx_clock_irq_handler(void)
         intpend = nrf_clock_int_pending_get(NRF_CLOCK);
 #endif
     }
+}
+#else
+#if NRF_CLOCK_HAS_INTPEND
+    uint32_t intpend = nrf_clock_int_pending_get(NRF_CLOCK);
+#else
+    uint32_t intpend = nrf_clock_int_enable_check(NRF_CLOCK, UINT32_MAX);
+#endif
+
+    while (intpend != 0)
+    {
+        uint32_t int_bit = 31 - NRF_CLZ(intpend);
+        nrf_clock_int_mask_t int_mask = (nrf_clock_int_mask_t)NRFX_BIT(int_bit);
+        nrf_clock_event_t evt = (nrf_clock_event_t)NRFY_INT_BITPOS_TO_EVENT(int_bit);
+        nrfx_clock_evt_type_t evt_type = (nrfx_clock_evt_type_t)int_bit;
+        bool call_handler = true;
+#if !NRF_CLOCK_HAS_INTPEND
+        intpend &= ~int_mask;
+        // Check if event is set for that interrupt and if not continue.
+        if (!nrf_clock_event_check(NRF_CLOCK, evt)) {
+            continue;
+        }
+#endif
+
+        nrf_clock_event_clear(NRF_CLOCK, evt);
+        nrf_clock_int_disable(NRF_CLOCK, int_mask);
+
+        NRFX_LOG_DEBUG("Event: %s", NRFX_CLOCK_EVT2STR(evt_type));
+        switch (int_mask)
+        {
+            case NRF_CLOCK_INT_HF_STARTED_MASK:
+#if NRFX_CHECK(USE_WORKAROUND_FOR_ANOMALY_201)
+                if (!m_clock_cb.hfclk_started)
+                {
+                    m_clock_cb.hfclk_started = true;
+                }
+                else
+                {
+                    call_handler = false;
+                }
+#endif
+                break;
+            case NRF_CLOCK_INT_LF_STARTED_MASK:
+            {
+#if NRFX_CHECK(NRFX_CLOCK_CONFIG_LFXO_TWO_STAGE_ENABLED)
+                nrf_clock_lfclk_t lfclksrc;
+                (void)nrf_clock_is_running(NRF_CLOCK, NRF_CLOCK_DOMAIN_LFCLK, &lfclksrc);
+                if (lfclksrc == NRF_CLOCK_LFCLK_RC)
+                {
+                    // After the LFRC oscillator start switch to external source.
+                    nrf_clock_lf_src_set(NRF_CLOCK, (nrf_clock_lfclk_t)NRFX_CLOCK_CONFIG_LF_SRC);
+                    nrf_clock_int_enable(NRF_CLOCK, int_mask);
+                    nrf_clock_task_trigger(NRF_CLOCK, NRF_CLOCK_TASK_LFCLKSTART);
+                    call_handler = false;
+                }
+                else
+#endif
+                {
+                    // After the LF clock external source start invoke user callback.
+                }
+                break;
+            }
+#if NRFX_CHECK(NRFX_CLOCK_CONFIG_LF_CAL_ENABLED)
+#if NRF_CLOCK_HAS_CALIBRATION_TIMER && NRFX_CHECK(NRFX_CLOCK_CONFIG_CT_ENABLED)
+            case NRF_CLOCK_INT_CTTO_MASK:
+                break;
+#endif
+            case NRF_CLOCK_INT_DONE_MASK:
+#if NRFX_CHECK(USE_WORKAROUND_FOR_ANOMALY_192)
+                *(volatile uint32_t *)0x40000C34 = 0x00000000;
+#endif
+                m_clock_cb.cal_state = CAL_STATE_IDLE;
+                break;
+#endif // NRFX_CLOCK_CONFIG_LF_CAL_ENABLED
+#if NRF_CLOCK_HAS_HFCLKAUDIO
+            case NRF_CLOCK_INT_HFAUDIO_STARTED_MASK:
+                break;
+#endif
+#if NRF_CLOCK_HAS_HFCLK192M
+            case NRF_CLOCK_INT_HF192M_STARTED_MASK:
+                break;
+#endif
+#if NRFX_CHECK(NRF_CLOCK_HAS_XO_TUNE)
+            case NRF_CLOCK_INT_XOTUNED_MASK:
+                m_clock_cb.xo_tune_in_progress = false;
+                // Enable XOTUNEERROR interrupt to handle situation when XO is out of tune.
+                nrf_clock_event_clear(NRF_CLOCK, NRF_CLOCK_EVENT_XOTUNEERROR);
+                nrf_clock_int_enable(NRF_CLOCK, NRF_CLOCK_INT_XOTUNEERROR_MASK);
+                break;
+            case NRF_CLOCK_INT_XOTUNEERROR_MASK:
+                break;
+            case NRF_CLOCK_INT_XOTUNEFAILED_MASK:
+                m_clock_cb.xo_tune_in_progress = false;
+                break;
+#endif
+            default:
+                NRFX_ASSERT(0);
+                break;
+        }
+
+        if (call_handler)
+        {
+            m_clock_cb.event_handler(evt_type);
+        }
+#if NRF_CLOCK_HAS_INTPEND
+        intpend = nrf_clock_int_pending_get(NRF_CLOCK);
+#endif
+    }
+#endif
 }
 
 #endif // NRFX_CHECK(NRFX_CLOCK_ENABLED)
